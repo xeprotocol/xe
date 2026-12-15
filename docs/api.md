@@ -282,6 +282,12 @@ a fleet-wide crash loop — so neither condition appears here.
 `200` when live, `503` when not. Checks: `serving`, `sampler_alive`,
 `store_readable`.
 
+`store_readable` fails when the sampler panicked, or when the ledger store read
+error count (also exported as `xe_store_read_errors_total`, and as
+`store_read_errors` / `store_read_errors_since_last_sample` in the snapshot)
+went up since the previous sample. Those counters track reads that failed and
+were surfaced to callers as empty or partial data instead of an error.
+
 ```bash
 curl https://ldn.core.test.network/health
 ```

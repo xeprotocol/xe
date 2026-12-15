@@ -67,6 +67,9 @@ type Snapshot struct {
 	PendingSends  int `json:"pending_sends"`
 	ConflictsOpen int `json:"conflicts_open"`
 
+	StoreReadErrors      uint64 `json:"store_read_errors"`
+	StoreReadErrorsDelta uint64 `json:"store_read_errors_since_last_sample"`
+
 	UnfinalizedPositions int       `json:"unfinalized_positions"`
 	FinalHeightSum       uint64    `json:"final_height_sum"`
 	FinalityAdvances     uint64    `json:"finality_advances"`
@@ -105,6 +108,8 @@ type observer struct {
 
 	peersFn    func() int
 	lastSyncFn func() time.Time
+
+	lastStoreReadErrors uint64
 }
 
 type chainLen struct {
@@ -136,6 +141,10 @@ func (n *Node) StartObservability(cfg ObsConfig) *Observer {
 	metrics.RegisterCounterFunc("xe_finality_advances_total",
 		"Times a per-account final-height watermark has advanced since this process started. Flat forever means nothing is finalizing.",
 		func() float64 { return float64(n.Ledger.FinalityAdvances()) })
+
+	metrics.RegisterCounterFunc("xe_store_read_errors_total",
+		"Ledger store reads that failed and were surfaced to the caller as empty or partial data instead of an error, since this process started.",
+		func() float64 { return float64(core.StoreReadErrors()) })
 
 	o.sample()
 	metrics.SetPreScrape(o.publishDerived)
@@ -183,6 +192,7 @@ func NewFixedObserver(cfg ObsConfig, snap *Snapshot, peers int, lastSync time.Ti
 
 func (o *observer) sample() {
 	now := core.Now()
+	prevStoreReadErrors := o.lastStoreReadErrors
 	s := &Snapshot{
 		At:                now,
 		Supply:            map[string]uint64{},
@@ -290,8 +300,19 @@ func (o *observer) sample() {
 		s.StoreSizeBytes = dirSize(o.cfg.DataDir)
 	}
 
+	s.StoreReadErrors = core.StoreReadErrors()
+	s.StoreReadErrorsDelta = storeReadErrorDelta(prevStoreReadErrors, s.StoreReadErrors)
+	o.lastStoreReadErrors = s.StoreReadErrors
+
 	o.snap.Store(s)
 	o.publish(s)
+}
+
+func storeReadErrorDelta(prev, cur uint64) uint64 {
+	if cur <= prev {
+		return 0
+	}
+	return cur - prev
 }
 
 func boolGauge(b bool) float64 {
@@ -513,10 +534,16 @@ func evaluateHealth(in healthInputs) *HealthReport {
 		} else {
 			r.Checks = append(r.Checks, pass("sampler_alive", fmt.Sprintf("sample %s old", age.Round(time.Second))))
 		}
-		if in.snap.Error != "" {
+		switch {
+		case in.snap.Error != "":
 			r.Checks = append(r.Checks, fail("store_readable", in.snap.Error))
-		} else {
-			r.Checks = append(r.Checks, pass("store_readable", ""))
+		case in.snap.StoreReadErrorsDelta > 0:
+			r.Checks = append(r.Checks, fail("store_readable",
+				fmt.Sprintf("%d store read error(s) since the last sample (%d since start) — a failed store read was surfaced as empty or partial data, not an error",
+					in.snap.StoreReadErrorsDelta, in.snap.StoreReadErrors)))
+		default:
+			r.Checks = append(r.Checks, pass("store_readable",
+				fmt.Sprintf("0 store read errors since the last sample (%d since start)", in.snap.StoreReadErrors)))
 		}
 	}
 
